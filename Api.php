@@ -8,7 +8,7 @@ use Illuminate\Support\Facades\Http;
 
 /**
  * Orboni's API, as much of it as Paymenter needs: the currencies a price can
- * be set in, a checkout session made and read back. `Authorization: Bearer
+ * be set in, a checkout session made and read back, the sessions listed. `Authorization: Bearer
  * sk_…`, JSON both ways.
  */
 class Api
@@ -68,6 +68,20 @@ class Api
         }
 
         return $this->request('GET', '/v1/checkout/sessions/'.rawurlencode($id));
+    }
+
+    /**
+     * One page of the project's checkout sessions, newest first: `limit`,
+     * `payment_status`, `created[gte]`, `starting_after`.
+     *
+     * @param  array<string, mixed>  $query
+     * @return array<string, mixed>
+     *
+     * @throws ApiException
+     */
+    public function listSessions(array $query): array
+    {
+        return $this->request('GET', '/v1/checkout/sessions?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986));
     }
 
     /**

@@ -6,30 +6,32 @@ use App\Attributes\ExtensionMeta;
 use App\Classes\Extension\Gateway;
 use App\Exceptions\DisplayException;
 use App\Models\Invoice;
+use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
+use Throwable;
 
 /**
  * Orboni for Paymenter: an invoice is paid on Orboni's payment page, in the
  * invoice's own currency when Orboni takes it, to the wallets the merchant set
  * in the Orboni dashboard. Orboni never holds the money; it watches the chain
  * and tells Paymenter with a signed webhook, and the invoice is read back when
- * the buyer returns.
+ * the buyer returns. {@see Check} records, every 15 minutes, what neither did.
  */
 #[ExtensionMeta(
     name: 'Orboni',
     description: 'Crypto payments (USDT, USDC, BTC, ETH and more) straight to your own wallets. Orboni never holds your money.',
-    version: '1.0.1',
+    version: '1.0.2',
     author: 'Orboni',
     url: 'https://orboni.com/docs/paymenter',
     icon: 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij48cGF0aCBkPSJNMjcgMTIuNjRBMTEuNSAxMS41IDAgMSAxIDE5LjM2IDUiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzFmYjVjMCIgc3Ryb2tlLXdpZHRoPSI1Ii8+PGNpcmNsZSBjeD0iMjMuNzEiIGN5PSI4LjI5IiByPSI0LjQiIGZpbGw9IiNmZmIzOGEiLz48L3N2Zz4K',
 )]
 class Orboni extends Gateway
 {
-    public const VERSION = '1.0.1';
+    public const VERSION = '1.0.2';
 
     /** The extension's name in Paymenter's gateways table (`ExtensionHelper::addPayment`). */
     public const NAME = 'Orboni';
@@ -51,9 +53,22 @@ class Orboni extends Gateway
      */
     private const REUSE_MIN_SECONDS = 300;
 
+    /** Bound once the check is in this process's schedule. */
+    private const SCHEDULED = 'orboni.check-scheduled';
+
     public function boot()
     {
         require __DIR__.'/routes.php';
+
+        // Paymenter runs Laravel's scheduler every minute (its cron line).
+        $app = app();
+        if (! $app->bound(self::SCHEDULED)) {
+            $app->instance(self::SCHEDULED, true);
+            $app->afterResolving(Schedule::class, static fn (Schedule $schedule) => Check::schedule($schedule));
+            if ($app->resolved(Schedule::class)) {
+                Check::schedule($app->make(Schedule::class));
+            }
+        }
     }
 
     public function getConfig($values = [])
@@ -194,7 +209,8 @@ class Orboni extends Gateway
      * taken or one that is not this site's (Orboni sends a project's events to
      * every endpoint, and a non-2xx is sent again for days), 401 for a bad
      * signature, 400 for a body that is no event, 503 while it cannot decide
-     * yet (Orboni not answering) so Orboni retries later.
+     * yet (Orboni not answering, the database refusing) so Orboni retries
+     * later; {@see Check} reads it too.
      */
     public function webhook(Request $request): JsonResponse
     {
@@ -227,14 +243,16 @@ class Orboni extends Gateway
 
         $api = new Api((string) $this->config('secret_key'));
         try {
-            $session = $api->getSession((string) $object['id']);
+            Sync::follow($invoice, (string) $object['id'], $api, $event['type']);
         } catch (ApiException $e) {
             Log::error('Orboni: webhook '.$event['type'].', invoice '.$invoice->id.': could not read the session back: '.$e->getMessage());
 
             return response()->json(['result' => 'retry_later'], 503);
-        }
+        } catch (Throwable $e) {
+            Log::error('Orboni: webhook '.$event['type'].', invoice '.$invoice->id.': could not be recorded ('.$e::class.': '.$e->getMessage().'). Orboni sends it again, and the check every 15 minutes reads it too.');
 
-        Sync::apply($invoice, $session, $event['type']);
+            return response()->json(['result' => 'retry_later'], 503);
+        }
 
         return response()->json(['result' => 'received']);
     }
@@ -255,9 +273,9 @@ class Orboni extends Gateway
         if (is_array($kept) && is_string($kept['session'] ?? null) && $found->status === 'pending') {
             $api = new Api((string) $this->config('secret_key'));
             try {
-                Sync::apply($found, $api->getSession($kept['session']));
-            } catch (ApiException $e) {
-                Log::warning('Orboni: invoice '.$found->id.': could not read session '.$kept['session'].' on the buyer\'s return: '.$e->getMessage());
+                Sync::follow($found, $kept['session'], $api);
+            } catch (Throwable $e) {
+                Log::warning('Orboni: invoice '.$found->id.': session '.$kept['session'].' could not be read or recorded on the buyer\'s return: '.$e->getMessage());
             }
         }
 
